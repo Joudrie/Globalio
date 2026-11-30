@@ -1,0 +1,133 @@
+# Publishes https://globalio.app on GitHub Pages.
+#
+# The code lives in Joudrie/Global. This repo only publishes it: each repo gets
+# one Pages site, and Global's is the test site (joudrie.github.io/Global/).
+#
+# Every 15 minutes it checks Global's main branch and publishes it if it has
+# changed since the last publish (deployed.txt records that commit). Running it
+# by hand (Actions > "Publish globalio.app" > Run workflow) always publishes.
+name: Publish globalio.app
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/publish.yml"]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.src.outputs.sha }}
+      go: ${{ steps.src.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find Global's newest commit
+        id: src
+        run: |
+          sha=$(git ls-remote https://github.com/Joudrie/Global refs/heads/main | cut -f1)
+          test -n "$sha"
+          last=$(cat deployed.txt 2>/dev/null || true)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$sha" = "$last" ]; then
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            echo "globalio.app already has ${sha::7}."
+          else
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "Publishing ${sha::7} (last published: ${last::7})."
+          fi
+
+      - if: steps.src.outputs.go == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Joudrie/Global
+          ref: ${{ steps.src.outputs.sha }}
+          path: src
+
+      - if: steps.src.outputs.go == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/package-lock.json
+
+      - name: Build
+        if: steps.src.outputs.go == 'true'
+        working-directory: src
+        run: |
+          npm ci
+          npm run build
+
+      - name: Check the build before publishing
+        if: steps.src.outputs.go == 'true'
+        working-directory: src/dist
+        run: |
+          grep -q pub-2216954143093824 ads.txt
+          test -s index.html
+          test -s 404.html
+          test -s about/index.html
+          test -s privacy.html || test -s privacy/index.html
+          ! grep -q 'noindex' index.html
+          echo "${{ steps.src.outputs.sha }}" > version.txt
+
+      - if: steps.src.outputs.go == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: src/dist
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  record:
+    needs: [build, deploy]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Remember what was published
+        run: |
+          echo "${{ needs.build.outputs.sha }}" > deployed.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add deployed.txt
+          git diff --cached --quiet || { git commit -q -m "Published Joudrie/Global@${{ needs.build.outputs.sha }}"; git push; }
+
+      # Informational until globalio.app's DNS points at GitHub Pages: before
+      # that, globalio.app is still the old host and this step only warns.
+      - name: Check the live site
+        continue-on-error: true
+        run: |
+          want="${{ needs.build.outputs.sha }}"
+          for i in 1 2 3 4 5 6; do
+            got=$(curl -fsS "https://globalio.app/version.txt?t=$(date +%s)" 2>/dev/null || true)
+            [ "$got" = "$want" ] && break
+            sleep 20
+          done
+          if [ "$got" != "$want" ]; then
+            echo "::warning::globalio.app is not serving ${want::7} yet (got '${got::7}')."
+            exit 1
+          fi
+          curl -fsS https://globalio.app/ads.txt | grep -q pub-2216954143093824
+          test "$(curl -s -o /dev/null -w '%{http_code}' https://globalio.app/about/)" = 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' https://globalio.app/no-such-page)" = 404
+          echo "globalio.app is serving ${want::7}."
