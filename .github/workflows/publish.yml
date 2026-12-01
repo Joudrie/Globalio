@@ -10,7 +10,8 @@ name: Publish globalio.app
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    # Off the top of the hour, when GitHub's scheduler is busiest and drops runs.
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
   push:
     branches: [main]
